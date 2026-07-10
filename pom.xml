@@ -1,0 +1,204 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+
+    <groupId>org.example</groupId>
+    <artifactId>mywork</artifactId>
+    <version>1.0-SNAPSHOT</version>
+
+    <properties>
+        <maven.compiler.source>21</maven.compiler.source>
+        <maven.compiler.target>21</maven.compiler.target>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <jackson.version>2.17.1</jackson.version>
+        <logback.version>1.5.6</logback.version>
+        <slf4j.version>2.0.13</slf4j.version>
+        <sqlite.version>3.46.0.0</sqlite.version>
+    </properties>
+
+    <dependencies>
+        <!-- JSON processing -->
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+            <version>${jackson.version}</version>
+        </dependency>
+
+        <!-- SQLite for persistent storage -->
+        <dependency>
+            <groupId>org.xerial</groupId>
+            <artifactId>sqlite-jdbc</artifactId>
+            <version>${sqlite.version}</version>
+        </dependency>
+
+        <!-- Logging: 显式声明 slf4j-api 2.x，压过 sqlite-jdbc 传递的 1.7.36，
+             否则 logback 1.5.x (需 2.x 服务绑定) 无法绑定，日志全部丢失变 NOP -->
+        <dependency>
+            <groupId>org.slf4j</groupId>
+            <artifactId>slf4j-api</artifactId>
+            <version>${slf4j.version}</version>
+        </dependency>
+        <dependency>
+            <groupId>ch.qos.logback</groupId>
+            <artifactId>logback-classic</artifactId>
+            <version>${logback.version}</version>
+        </dependency>
+    </dependencies>
+
+    <build>
+        <finalName>mywork-agent</finalName>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>3.14.1</version>
+                <configuration>
+                    <source>21</source>
+                    <target>21</target>
+                    <encoding>UTF-8</encoding>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-resources-plugin</artifactId>
+                <version>3.3.1</version>
+            </plugin>
+            <!-- Build a runnable fat jar -->
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-shade-plugin</artifactId>
+                <version>3.6.0</version>
+                <executions>
+                    <execution>
+                        <phase>package</phase>
+                        <goals>
+                            <goal>shade</goal>
+                        </goals>
+                        <configuration>
+                            <transformers>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ManifestResourceTransformer">
+                                    <mainClass>com.mywork.agent.Main</mainClass>
+                                </transformer>
+                                <transformer implementation="org.apache.maven.plugins.shade.resource.ServicesResourceTransformer"/>
+                            </transformers>
+                            <filters>
+                                <filter>
+                                    <artifact>*:*</artifact>
+                                    <excludes>
+                                        <exclude>META-INF/*.SF</exclude>
+                                        <exclude>META-INF/*.DSA</exclude>
+                                        <exclude>META-INF/*.RSA</exclude>
+                                    </excludes>
+                                </filter>
+                            </filters>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+        </plugins>
+    </build>
+
+    <!--
+      Windows 原生打包：在 Windows 上执行 `mvn package` 时自动激活。
+      产物：target/native/MyWorkAgent/  (独立 app 文件夹，内含 MyWorkAgent.exe + 内嵌 JRE，免安装 Java)
+      流程（全部在单个 antrun 串行执行，顺序确定）：
+        校验 fat jar 已 shade → 拷贝到 jpackage-input → jlink 裁剪最小 JRE → jpackage 生成 app-image
+      说明：jpackage 只能生成"当前操作系统"的原生包，故仅 Windows 激活；
+            在 WSL/Linux 下本 profile 不激活，不影响正常 jar 打包。
+    -->
+    <profiles>
+        <profile>
+            <id>windows-exe</id>
+            <activation>
+                <os>
+                    <family>windows</family>
+                </os>
+            </activation>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-antrun-plugin</artifactId>
+                        <version>3.1.0</version>
+                        <executions>
+                            <execution>
+                                <id>build-native-app</id>
+                                <phase>package</phase>
+                                <goals><goal>run</goal></goals>
+                                <configuration>
+                                    <target>
+                                        <!-- 0. 清理上次产物（jlink/jpackage 要求输出目录不能已存在） -->
+                                        <delete dir="${project.build.directory}/native" quiet="true"/>
+                                        <delete dir="${project.build.directory}/custom-jre" quiet="true"/>
+                                        <delete dir="${project.build.directory}/jpackage-input" quiet="true"/>
+                                        <mkdir dir="${project.build.directory}/jpackage-input"/>
+
+                                        <!-- 1. 校验 fat jar 已被 shade 插件处理过（&gt;1MB 才算含依赖） -->
+                                        <!--    若失败说明 shade 未先于本步骤运行，应执行 mvn clean package -->
+                                        <length property="fatJar.size" file="${project.build.directory}/${project.build.finalName}.jar"/>
+                                        <echo level="info">fat jar 大小: ${fatJar.size} 字节</echo>
+                                        <fail message="ERROR: ${project.build.finalName}.jar 过小 (${fatJar.size} 字节)，shade 插件可能未执行。请用 'mvn clean package' 重新打包。">
+                                            <condition>
+                                                <length file="${project.build.directory}/${project.build.finalName}.jar" when="less" length="1000000"/>
+                                            </condition>
+                                        </fail>
+
+                                        <!-- 2. 拷贝 fat jar 到干净目录（ant copy 是纯二进制拷贝，无文本过滤风险） -->
+                                        <copy file="${project.build.directory}/${project.build.finalName}.jar"
+                                              tofile="${project.build.directory}/jpackage-input/${project.build.finalName}.jar"/>
+
+                                        <!-- 3. jlink 裁剪最小 JRE（含 AWT/JDBC/HttpClient/TLS/XML 等运行时所需模块） -->
+                                        <exec executable="${java.home}/bin/jlink" failonerror="true">
+                                            <arg value="--module-path"/>
+                                            <arg value="${java.home}/jmods"/>
+                                            <arg value="--add-modules"/>
+                                            <arg value="java.base,java.desktop,java.naming,java.net.http,java.sql,java.logging,java.management,java.xml,jdk.localedata,jdk.crypto.cryptoki,jdk.crypto.ec,jdk.unsupported"/>
+                                            <arg value="--strip-debug"/>
+                                            <arg value="--no-header-files"/>
+                                            <arg value="--no-man-pages"/>
+                                            <arg value="--compress=zip-9"/>
+                                            <arg value="--output"/>
+                                            <arg value="${project.build.directory}/custom-jre"/>
+                                        </exec>
+
+                                        <!-- 4. jpackage 生成 app-image（含 .exe + 内嵌 JRE；win-console 选项使其作为控制台程序运行） -->
+                                        <exec executable="${java.home}/bin/jpackage" failonerror="true">
+                                            <arg value="--type"/>
+                                            <arg value="app-image"/>
+                                            <arg value="--win-console"/>
+                                            <arg value="--icon"/>
+                                            <arg value="${project.basedir}/packaging/app.ico"/>
+                                            <arg value="--name"/>
+                                            <arg value="MyWorkAgent"/>
+                                            <arg value="--app-version"/>
+                                            <arg value="1.0.0"/>
+                                            <arg value="--vendor"/>
+                                            <arg value="MyWork"/>
+                                            <arg value="--input"/>
+                                            <arg value="${project.build.directory}/jpackage-input"/>
+                                            <arg value="--main-jar"/>
+                                            <arg value="${project.build.finalName}.jar"/>
+                                            <arg value="--main-class"/>
+                                            <arg value="com.mywork.agent.Main"/>
+                                            <arg value="--runtime-image"/>
+                                            <arg value="${project.build.directory}/custom-jre"/>
+                                            <arg value="--dest"/>
+                                            <arg value="${project.build.directory}/native"/>
+                                            <arg value="--java-options"/>
+                                            <arg value="-Dfile.encoding=UTF-8"/>
+                                        </exec>
+
+                                        <echo level="info">原生应用已生成: ${project.build.directory}/native/MyWorkAgent/MyWorkAgent.exe</echo>
+                                    </target>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+    </profiles>
+
+</project>
